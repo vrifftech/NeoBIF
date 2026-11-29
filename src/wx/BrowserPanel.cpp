@@ -10,6 +10,8 @@
 #include "NeoSettings.hpp"
 #include "NeoViewState.hpp"
 #include "NeoWxUi.hpp"
+#include "NeoItpPalette.hpp"
+#include <wx/choice.h>
 #include <neoshared/PathUtf8.hpp>
 #include <neoshared/game/OverrideAliases.hpp>
 
@@ -91,6 +93,7 @@ enum class NodeKind {
     Type,
     Resource,
     Page,
+    Palette,
 };
 
 #if !defined(__EMSCRIPTEN__)
@@ -122,6 +125,7 @@ struct GameSession {
     std::map<std::size_t, std::filesystem::path> explicitRelocations;
     std::vector<bool> visibleBif, visibleLoose;
     wxTreeItemId treeRoot;
+    std::optional<neoitp::Catalog> palettes;
 #if !defined(__EMSCRIPTEN__)
     std::unique_ptr<IndexJob> indexing;
 #endif
@@ -147,6 +151,7 @@ public:
     std::uint16_t type;
     std::string directoryPath;
     std::shared_ptr<const std::vector<std::size_t>> lazyResources;
+    std::shared_ptr<const std::vector<ResourceSelection>> paletteResources, paletteVisible;
     bool populated{};
 };
 
@@ -414,6 +419,8 @@ private:
     std::uint64_t browserSelectionRequest_{};
     bool browserIndexing_{};
 #endif
+    wxChoice* view_{};
+    bool itpMode_{};
     wxSearchCtrl* filter_{nullptr};
     wxStaticText* searchCount_{nullptr};
     wxSplitterWindow* splitter_{nullptr};
@@ -531,6 +538,7 @@ private:
                 forgetSessionSelection(*game);
                 game->treeRoot = {};
                 game->archive = std::move(*key);
+                game->palettes.reset();
                 game->looseArchives.clear();
                 logScan(game->scanRoot, "KEY/BIF resources ready; loading game archives and Override in the background.");
                 std::ostringstream issues;
@@ -542,6 +550,7 @@ private:
             }
             if (loose) {
                 game->looseArchives = std::move(*loose);
+                game->palettes.reset();
                 logSessionIssues(*game);
                 logScan(game->scanRoot, "Indexing complete: " +
                     std::to_string(game->archive.resources().size() + game->looseArchives.resources().size()) + " resources.");
@@ -655,7 +664,7 @@ private:
         groupByTypeItem_ = view->AppendCheckItem(ID_GroupByType, "Group Resources by &Type");
         groupByTypeItem_->Check(groupByType_);
         view->AppendSeparator();
-        view->Append(ID_ExpandAll, "&Expand Archive/Type Branches");
+        view->Append(ID_ExpandAll, "&Expand Branches");
         view->Append(ID_CollapseAll, "&Collapse All");
         view->AppendSeparator();
         if(!context_.embedded) {
@@ -710,6 +719,14 @@ private:
 
         auto* filterBlock = new wxBoxSizer(wxVERTICAL);
         auto* filterRow = new wxBoxSizer(wxHORIZONTAL);
+        filterRow->Add(new wxStaticText(root, wxID_ANY, "View:"), 0,
+                       wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(6));
+        view_ = new wxChoice(root, wxID_ANY);
+        view_->Append("Archives");
+        view_->Append("ITP categories");
+        view_->SetSelection(0);
+        view_->SetName("Resource browser view");
+        filterRow->Add(view_, 0, wxRIGHT, FromDIP(12));
         filterRow->Add(new wxStaticText(root, wxID_ANY, "Search:"), 0,
                        wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(6));
         filter_ = new wxSearchCtrl(root, wxID_ANY);
@@ -857,6 +874,12 @@ private:
             for(const auto& resource:selections)openResource(resource,editor);
         },neobif::ui::kOpenWithFirstCommandId,
           neobif::ui::kOpenWithFirstCommandId+neobif::ui::kOpenWithCommandCapacity-1);
+        view_->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) {
+            captureTreeState(tree_->GetRootItem());
+            itpMode_ = view_->GetSelection() == 1;
+            groupByTypeItem_->Enable(!itpMode_);
+            rebuildTree();
+        });
         Bind(wxEVT_TIMER, [this](wxTimerEvent&) { rebuildTree(); }, ID_FilterTimer);
 #if !defined(__EMSCRIPTEN__)
         Bind(wxEVT_TIMER, [this](wxTimerEvent&) { pollIndexes(); }, ID_IndexTimer);
@@ -1027,6 +1050,12 @@ private:
             zipLabel = "Save Resource Type as ZIP...";
             entireLabel = "Extract Entire Resource Type...";
             entireZipLabel = "Save Entire Resource Type as ZIP...";
+            break;
+        case NodeKind::Palette:
+            extractLabel = "Extract Category...";
+            zipLabel = "Save Category as ZIP...";
+            entireLabel = "Extract Entire Category...";
+            entireZipLabel = "Save Entire Category as ZIP...";
             break;
         case NodeKind::Page:
             extractLabel = "Extract Page...";
@@ -1608,6 +1637,7 @@ private:
         frame->expandedNodes_.clear();frame->selectedNodes_.clear();frame->tree_->DeleteAllItems();
         frame->session().archive = std::move(loaded);
         frame->session().looseArchives = std::move(loadedLoose);
+        frame->session().palettes.reset();
         frame->session().keyPath = std::filesystem::path(key->relativePath);
         frame->session().scanRoot = frame->session().keyPath.parent_path();
         frame->session().supplementaryFiles.clear();
@@ -1684,6 +1714,7 @@ private:
             forgetSessionSelection(game);
             game.treeRoot = {};
             game.archive.clear();
+            game.palettes.reset();
             game.looseArchives.clear();
             game.explicitRelocations.clear();
             game.name.clear();
@@ -1822,6 +1853,11 @@ private:
     void revealSearchResults(const wxTreeItemId& item, std::size_t& budget) {
         const auto* data = dynamic_cast<NodeData*>(tree_->GetItemData(item));
         if (!data) return;
+        if (data->paletteVisible && !data->paletteVisible->empty()) {
+            if (data->paletteVisible->size() > budget) return;
+            budget -= data->paletteVisible->size();
+            populateNode(item);
+        }
         if (data->lazyResources) {
             // Reveal small result sets, but do not undo lazy pagination on
             // queries matching tens of thousands of resources.
@@ -1866,8 +1902,31 @@ private:
 
     void populateNode(const wxTreeItemId& item) {
         auto* data=dynamic_cast<NodeData*>(tree_->GetItemData(item));
-        if(!data || data->populated || !data->lazyResources) return;
+        if(!data || data->populated) return;
         auto& game = *data->session;
+        if (data->paletteVisible) {
+            data->populated = true;
+            const auto& resources = *data->paletteVisible;
+            constexpr std::size_t pageSize = 512;
+            if (resources.size() > pageSize) {
+                for (std::size_t start = 0; start < resources.size(); start += pageSize) {
+                    const auto end = std::min(resources.size(), start + pageSize);
+                    auto* page = new NodeData(&game, NodeKind::Page, kNoIndex, start, data->type,
+                                             ResourceSource::KeyBif, data->directoryPath);
+                    page->paletteResources = page->paletteVisible =
+                        std::make_shared<const std::vector<ResourceSelection>>(
+                            resources.begin() + start, resources.begin() + end);
+                    const auto child = tree_->AppendItem(item, wxui::toWx("Resources " +
+                        std::to_string(start + 1) + "-" + std::to_string(end)), -1, -1, page);
+                    tree_->SetItemHasChildren(child, true);
+                }
+            } else for (const auto& resource : resources) {
+                if (resource.source == ResourceSource::KeyBif) appendBifResourceNode(game, item, resource.resourceIndex);
+                else appendLooseResourceNode(game, item, resource.resourceIndex);
+            }
+            return;
+        }
+        if (!data->lazyResources) return;
         data->populated=true;
         const auto& indices=*data->lazyResources;
         constexpr std::size_t pageSize=512;
@@ -1897,6 +1956,16 @@ private:
                 const auto type=data->source==neoshared::bif::ResourceSource::KeyBif?game.archive.resources()[index].type:game.looseArchives.resources()[index].type;
                 const NodeData resource(&game, NodeKind::Resource,data->ownerIndex,index,type,data->source);
                 if(selectedNodes_.count(nodeKey(resource))){reveal=true;break;}
+            }
+            if (data->paletteResources) for (const auto& selected : *data->paletteResources) {
+                const auto owner = selected.source == ResourceSource::KeyBif
+                    ? game.archive.resources()[selected.resourceIndex].bifIndex
+                    : game.looseArchives.resources()[selected.resourceIndex].archiveIndex;
+                const auto type = selected.source == ResourceSource::KeyBif
+                    ? game.archive.resources()[selected.resourceIndex].type
+                    : game.looseArchives.resources()[selected.resourceIndex].type;
+                const NodeData resource(&game, NodeKind::Resource, owner, selected.resourceIndex, type, selected.source);
+                if (selectedNodes_.count(nodeKey(resource))) { reveal = true; break; }
             }
             if(reveal) { populateNode(item);tree_->Expand(item); }
             if(selectedNodes_.count(key))tree_->SelectItem(item);
@@ -1944,7 +2013,8 @@ private:
             if (game->keyPath.empty()) continue;
             game->treeRoot = tree_->AppendItem(root, sessionTreeLabel(*game), -1, -1,
                                               new NodeData(game.get(), NodeKind::Root));
-            buildSessionTree(*game, game->treeRoot, query);
+            if (itpMode_) buildPaletteTree(*game, game->treeRoot, query);
+            else buildSessionTree(*game, game->treeRoot, query);
             restoreTreeState(game->treeRoot);
             tree_->Expand(game->treeRoot);
             if (!query.empty()) {
@@ -1952,10 +2022,76 @@ private:
                 revealSearchResults(game->treeRoot, revealBudget);
             }
         }
-        if (selectedNodes_.empty() && session().treeRoot.IsOk())
+        wxArrayTreeItemIds restoredSelections;
+        tree_->GetSelections(restoredSelections);
+        if (restoredSelections.empty() && session().treeRoot.IsOk())
             tree_->SelectItem(session().treeRoot);
         tree_->Thaw();rebuilding_=false;
         showSelectedDetails();updateCommandState();updateSearchCount();
+    }
+
+    void buildPaletteTree(GameSession& game, const wxTreeItemId& root,
+                          const neoshared::bif::ResourceQuery& query) {
+        if (!game.palettes) {
+            std::set<std::uint16_t> types;
+            for (const auto& resource : game.archive.resources()) types.insert(resource.type);
+            for (const auto& resource : game.looseArchives.resources()) types.insert(resource.type);
+            game.palettes = neoitp::load([&](const std::string& name, std::uint16_t type) {
+                return neoshared::bif::resolveResourceDocument(game.archive, game.looseArchives, name, type);
+            }, neoshared::game::firstExisting(game.scanRoot, {"dialog.tlk"}), types);
+            for (const auto& issue : game.palettes->issues) logScan(game.scanRoot, "ITP error: " + issue);
+            if (game.palettes->files == 0 && game.archive.isOpen())
+                logScan(game.scanRoot, "No standard or custom ITP listings were loaded. Templates appear under Uncategorized.");
+        }
+        struct Group {
+            std::vector<ResourceSelection> all, direct;
+            std::size_t matches{};
+        };
+        std::map<neoitp::Path, Group> groups;
+        const auto add = [&](const auto& resource, ResourceSource source, bool matches) {
+            auto path = game.palettes->category(resource.type, resource.resref);
+            if (path.empty()) path = {"Other resources", "." + resource.extension};
+            const auto* entry = game.palettes->find(resource.type, resource.resref);
+            matches |= entry && query.matchesContext(entry->name);
+            for (const auto& category : path) matches |= query.matchesContext(category);
+            auto& visible = source == ResourceSource::KeyBif ? game.visibleBif : game.visibleLoose;
+            visible[resource.index] = matches;
+            neoitp::Path prefix;
+            for (const auto& part : path) {
+                prefix.push_back(part);
+                auto& group = groups[prefix];
+                group.all.push_back({source, resource.index});
+                if (matches) ++group.matches;
+            }
+            if (matches) groups[path].direct.push_back({source, resource.index});
+        };
+        for (const auto& resource : game.archive.resources()) {
+            const auto& owner = game.archive.bifs()[resource.bifIndex];
+            add(resource, ResourceSource::KeyBif, query.empty() || query.matchesContext(owner.storedPath) ||
+                resourceMatches(game, resource, owner, query));
+        }
+        for (const auto& resource : game.looseArchives.resources()) {
+            const auto& owner = game.looseArchives.archives()[resource.archiveIndex];
+            add(resource, ResourceSource::LooseArchive, query.empty() ||
+                looseResourceMatches(game, resource, owner, query));
+        }
+        std::map<neoitp::Path, wxTreeItemId> nodes;
+        nodes[{}] = root;
+        for (auto& [path, group] : groups) {
+            if (group.matches == 0) continue;
+            auto parent = path;
+            parent.pop_back();
+            std::string key;
+            for (const auto& part : path) key += std::to_string(part.size()) + ":" + part;
+            auto* data = new NodeData(&game, NodeKind::Palette, kNoIndex, kNoIndex, 0,
+                                      ResourceSource::KeyBif, key);
+            data->paletteResources = std::make_shared<const std::vector<ResourceSelection>>(std::move(group.all));
+            data->paletteVisible = std::make_shared<const std::vector<ResourceSelection>>(std::move(group.direct));
+            const auto item = tree_->AppendItem(nodes.at(parent), wxui::toWx(path.back() + " (" +
+                std::to_string(group.matches) + ")"), -1, -1, data);
+            nodes[path] = item;
+            tree_->SetItemHasChildren(item, !data->paletteVisible->empty());
+        }
     }
 
     void buildSessionTree(GameSession& game, const wxTreeItemId& root,
@@ -2011,6 +2147,10 @@ private:
         label << resource.fileName() << " - " << neoshared::bif::formatByteSize(resource.size);
         if (!resource.extractable) label << " [unavailable]";
         if (!resource.keyed) label << " [not indexed]";
+        if (itpMode_ && game.palettes) {
+            if (const auto* entry = game.palettes->find(resource.type, resource.resref)) label << " - " << entry->name;
+            label << " - " << game.archive.bifs()[resource.bifIndex].storedPath;
+        }
         tree_->AppendItem(parent, wxui::toWx(label.str()), -1, -1,
                           new NodeData(&game, NodeKind::Resource, resource.bifIndex,
                                        resourceIndex, resource.type,
@@ -2023,6 +2163,10 @@ private:
         std::ostringstream label;
         label << resource.fileName() << " - " << neoshared::bif::formatByteSize(resource.size);
         if (!resource.extractable) label << " [unavailable]";
+        if (itpMode_ && game.palettes) {
+            if (const auto* entry = game.palettes->find(resource.type, resource.resref)) label << " - " << entry->name;
+            label << " - " << neoshared::genericPathToUtf8(game.looseArchives.archives()[resource.archiveIndex].relativePath);
+        }
         tree_->AppendItem(parent, wxui::toWx(label.str()), -1, -1,
                           new NodeData(&game, NodeKind::Resource, resource.archiveIndex,
                                        resourceIndex, resource.type,
@@ -2129,7 +2273,11 @@ private:
                 }
             }
             break;
+        case NodeKind::Palette:
+            if (data->paletteResources) selected = *data->paletteResources;
+            break;
         case NodeKind::Page:
+            if (data->paletteResources) selected = *data->paletteResources;
             if(data->lazyResources)for(auto index:*data->lazyResources)selected.push_back({data->source,index});
             break;
         case NodeKind::Resource:
@@ -3082,6 +3230,11 @@ private:
                          << " additional messages are not shown.\n";
                 }
             }
+        } else if (data->kind == NodeKind::Palette || data->paletteResources) {
+            text << "ITP category\n============\n\n"
+                 << "Categories come from the installed ITP listings. Unlisted templates remain under Uncategorized.\n"
+                 << "Each resource retains its original source.\n\n";
+            writeSelectionSummary(selectedResources());
         } else if (data->kind == NodeKind::Type || data->kind == NodeKind::Page) {
             text << (data->kind == NodeKind::Page ? "Resource Page\n=============\n\n"
                                                   : "File Type\n=========\n\n")
@@ -3188,6 +3341,7 @@ private:
         const bool anyExtractable = open &&
             (session().archive.extractableResourceCount() != 0u ||
              session().looseArchives.extractableResourceCount() != 0u);
+        view_->Enable(!jobRunning_);
         if (openDirectoryButton_ != nullptr) openDirectoryButton_->Enable(!jobRunning_);
         if (openFilesButton_ != nullptr) openFilesButton_->Enable(!jobRunning_);
         if (addBifsButton_ != nullptr) addBifsButton_->Enable(open && !jobRunning_);
