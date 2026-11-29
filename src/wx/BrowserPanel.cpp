@@ -2090,7 +2090,9 @@ private:
             const auto item = tree_->AppendItem(nodes.at(parent), wxui::toWx(path.back() + " (" +
                 std::to_string(group.matches) + ")"), -1, -1, data);
             nodes[path] = item;
-            tree_->SetItemHasChildren(item, !data->paletteVisible->empty());
+            // Every retained category has matching resources, possibly nested
+            // in subcategories rather than in its direct lazy resource list.
+            tree_->SetItemHasChildren(item, true);
         }
     }
 
