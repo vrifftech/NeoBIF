@@ -124,6 +124,12 @@ struct GameSession {
     std::vector<std::filesystem::path> supplementaryFiles;
     std::map<std::size_t, std::filesystem::path> explicitRelocations;
     std::vector<bool> visibleBif, visibleLoose;
+    struct SearchText {std::string filename, type, id;};
+    std::vector<SearchText> bifSearch, looseSearch;
+    std::vector<std::string> archiveSearchPaths;
+    bool searchMetadataReady{};
+    std::size_t visibleCount{}, extractableCount{};
+    std::uint64_t extractableBytes{};
     wxTreeItemId treeRoot;
     std::optional<neoitp::Catalog> palettes;
 #if !defined(__EMSCRIPTEN__)
@@ -425,6 +431,14 @@ private:
     wxStaticText* searchCount_{nullptr};
     wxSplitterWindow* splitter_{nullptr};
     wxTreeCtrl* tree_{nullptr};
+    std::size_t treeRevision_{};
+    mutable std::size_t selectionRevision_{kNoIndex};
+    mutable const GameSession* selectionSession_{};
+    mutable wxArrayTreeItemIds selectionItems_;
+    mutable std::vector<ResourceSelection> filteredSelection_, entireSelection_;
+    mutable std::size_t selectionExtractable_{};
+    mutable std::uint64_t selectionBytes_{};
+    mutable bool entireSelectionExtractable_{};
     wxTextCtrl* details_{nullptr};
     wxStaticText* keyLabel_{nullptr};
     wxButton* openDirectoryButton_{nullptr};
@@ -491,9 +505,17 @@ private:
         }
         // Discard the old numeric tree indices before rebuilding the session.
         if (game.treeRoot.IsOk()) {
+            auto* focus = wxWindow::FindFocus();
+            const bool editingFilter = focus && (focus == filter_ || filter_->IsDescendant(focus));
+            long from, to;
+            filter_->GetSelection(&from, &to);
             rebuilding_ = true;
             tree_->Delete(game.treeRoot);
             rebuilding_ = false;
+            if (editingFilter) {
+                filter_->SetFocus();
+                filter_->SetSelection(from, to);
+            }
         }
     }
 
@@ -538,7 +560,7 @@ private:
                 forgetSessionSelection(*game);
                 game->treeRoot = {};
                 game->archive = std::move(*key);
-                game->palettes.reset();
+                game->palettes.reset();game->searchMetadataReady=false;
                 game->looseArchives.clear();
                 logScan(game->scanRoot, "KEY/BIF resources ready; loading game archives and Override in the background.");
                 std::ostringstream issues;
@@ -550,7 +572,7 @@ private:
             }
             if (loose) {
                 game->looseArchives = std::move(*loose);
-                game->palettes.reset();
+                game->palettes.reset();game->searchMetadataReady=false;
                 logSessionIssues(*game);
                 logScan(game->scanRoot, "Indexing complete: " +
                     std::to_string(game->archive.resources().size() + game->looseArchives.resources().size()) + " resources.");
@@ -903,6 +925,7 @@ private:
             if (key <= WXK_SPACE || key == WXK_DELETE ||
                 event.ControlDown() || event.AltDown() || event.MetaDown()) return;
             tree_->CallAfter([tree = tree_]() {
+                if (!tree->HasFocus()) return;
                 const auto item = tree->GetFocusedItem();
                 if (item.IsOk()) {
                     tree->UnselectAll();
@@ -1637,7 +1660,7 @@ private:
         frame->expandedNodes_.clear();frame->selectedNodes_.clear();frame->tree_->DeleteAllItems();
         frame->session().archive = std::move(loaded);
         frame->session().looseArchives = std::move(loadedLoose);
-        frame->session().palettes.reset();
+        frame->session().palettes.reset();frame->session().searchMetadataReady=false;
         frame->session().keyPath = std::filesystem::path(key->relativePath);
         frame->session().scanRoot = frame->session().keyPath.parent_path();
         frame->session().supplementaryFiles.clear();
@@ -1714,7 +1737,7 @@ private:
             forgetSessionSelection(game);
             game.treeRoot = {};
             game.archive.clear();
-            game.palettes.reset();
+            game.palettes.reset();game.searchMetadataReady=false;
             game.looseArchives.clear();
             game.explicitRelocations.clear();
             game.name.clear();
@@ -1818,30 +1841,45 @@ private:
         rebuildTree();
     }
 
+    void prepareSearchMetadata(GameSession& game) {
+        if(game.searchMetadataReady)return;
+        game.bifSearch.clear();game.looseSearch.clear();game.archiveSearchPaths.clear();
+        game.extractableCount=0;game.extractableBytes=0;
+        const auto prepare=[&](const auto& resources,auto& search) {
+            search.reserve(resources.size());
+            for(const auto& resource:resources) {
+                search.push_back({resource.fileName(),neoshared::bif::resourceTypeLabel(resource.type,game.archive.gameProfile()),
+                                  neoshared::bif::hexResourceId(resource.resourceId)});
+                if(resource.extractable) {++game.extractableCount;game.extractableBytes+=resource.size;}
+            }
+        };
+        prepare(game.archive.resources(),game.bifSearch);prepare(game.looseArchives.resources(),game.looseSearch);
+        for(const auto& archive:game.looseArchives.archives())game.archiveSearchPaths.push_back(neoshared::genericPathToUtf8(archive.relativePath));
+        game.searchMetadataReady=true;
+    }
+
     bool resourceMatches(const GameSession& game, const neoshared::bif::ResourceInfo& resource,
                          const neoshared::bif::BifInfo& bif,
                          const neoshared::bif::ResourceQuery& query) const {
-        return query.matches(resource.fileName(), resource.extension,
-            {resource.resref, neoshared::bif::resourceTypeLabel(resource.type, game.archive.gameProfile()),
-             neoshared::bif::hexResourceId(resource.resourceId), resource.status, bif.storedPath});
+        const auto& text=game.bifSearch[resource.index];
+        return query.matches(text.filename, resource.extension,
+            {resource.resref, text.type, text.id, resource.status, bif.storedPath});
     }
 
     bool looseResourceMatches(const GameSession& game, const neoshared::bif::LooseResourceInfo& resource,
                               const neoshared::bif::LooseArchiveInfo& archive,
                               const neoshared::bif::ResourceQuery& query) const {
-        return query.matches(resource.fileName(), resource.extension,
-            {resource.resref, neoshared::bif::resourceTypeLabel(resource.type, game.archive.gameProfile()),
-             neoshared::bif::hexResourceId(resource.resourceId), resource.status,
-             neoshared::genericPathToUtf8(archive.relativePath),
-             neoshared::bif::looseArchiveKindName(archive.kind)});
+        const auto& text=game.looseSearch[resource.index];
+        return query.matches(text.filename, resource.extension,
+            {resource.resref, text.type, text.id, resource.status,
+             game.archiveSearchPaths[archive.index],neoshared::bif::looseArchiveKindName(archive.kind)});
     }
 
     void updateSearchCount() {
         std::size_t total = 0, matches = 0;
         for (const auto& game : sessions_) {
             total += game->archive.resources().size() + game->looseArchives.resources().size();
-            matches += std::count(game->visibleBif.begin(), game->visibleBif.end(), true) +
-                       std::count(game->visibleLoose.begin(), game->visibleLoose.end(), true);
+            matches += game->visibleCount;
         }
         const auto text = filter_->GetValue().empty() ? resourceCountText(total) :
             std::to_string(matches) + " of " + std::to_string(total) + " resources match";
@@ -2001,12 +2039,18 @@ private:
 
     void rebuildTree() {
         if(rebuilding_ || jobRunning_)return;
-        rebuilding_=true;
+        auto* focus = wxWindow::FindFocus();
+        const bool editingFilter = focus && (focus == filter_ || filter_->IsDescendant(focus));
+        long from, to;
+        filter_->GetSelection(&from, &to);
+        rebuilding_=true;++treeRevision_;
         captureTreeState(tree_->GetRootItem());
         tree_->Freeze();tree_->DeleteAllItems();
         const auto root = tree_->AddRoot("Installations");
         const neoshared::bif::ResourceQuery query(wxui::toStd(filter_->GetValue()));
         for (auto& game : sessions_) {
+            prepareSearchMetadata(*game);
+            game->visibleCount=0;
             game->treeRoot = {};
             game->visibleBif.assign(game->archive.resources().size(), false);
             game->visibleLoose.assign(game->looseArchives.resources().size(), false);
@@ -2015,6 +2059,8 @@ private:
                                               new NodeData(game.get(), NodeKind::Root));
             if (itpMode_) buildPaletteTree(*game, game->treeRoot, query);
             else buildSessionTree(*game, game->treeRoot, query);
+            game->visibleCount=std::count(game->visibleBif.begin(),game->visibleBif.end(),true)+
+                               std::count(game->visibleLoose.begin(),game->visibleLoose.end(),true);
             restoreTreeState(game->treeRoot);
             tree_->Expand(game->treeRoot);
             if (!query.empty()) {
@@ -2028,6 +2074,11 @@ private:
             tree_->SelectItem(session().treeRoot);
         tree_->Thaw();rebuilding_=false;
         showSelectedDetails();updateCommandState();updateSearchCount();
+        // Native tree selection restoration can take focus from the search control.
+        if (editingFilter) {
+            filter_->SetFocus();
+            filter_->SetSelection(from, to);
+        }
     }
 
     void buildPaletteTree(GameSession& game, const wxTreeItemId& root,
@@ -2289,18 +2340,28 @@ private:
         return selected;
     }
 
-    std::vector<neoshared::bif::ResourceSelection> selectedResources(bool respectFilter=true) const {
+    const std::vector<ResourceSelection>& selectedResources(bool respectFilter=true) const {
         wxArrayTreeItemIds selectedItems;tree_->GetSelections(selectedItems);
-        std::vector<neoshared::bif::ResourceSelection> result;std::set<std::pair<int,std::size_t>> used;
-        for(const auto& item:selectedItems) {
-            const auto* data=dynamic_cast<NodeData*>(tree_->GetItemData(item));
-            for(const auto& resource:nodeResources(data)) {
-                const auto& visible=resource.source==neoshared::bif::ResourceSource::KeyBif?session().visibleBif:session().visibleLoose;
-                if(respectFilter && (resource.resourceIndex>=visible.size()||!visible[resource.resourceIndex]))continue;
-                if(used.emplace(static_cast<int>(resource.source),resource.resourceIndex).second)result.push_back(resource);
+        if(selectionRevision_!=treeRevision_ || selectionSession_!=activeSession_ || selectedItems!=selectionItems_) {
+            filteredSelection_.clear();entireSelection_.clear();selectionExtractable_=0;selectionBytes_=0;entireSelectionExtractable_=false;
+            std::vector<bool> bifSeen(session().visibleBif.size()),looseSeen(session().visibleLoose.size());
+            for(const auto& item:selectedItems) {
+                const auto* data=dynamic_cast<NodeData*>(tree_->GetItemData(item));
+                for(const auto& resource:nodeResources(data)) {
+                    const bool bif=resource.source==ResourceSource::KeyBif;
+                    auto& seen=bif?bifSeen:looseSeen;
+                    if(seen[resource.resourceIndex])continue;
+                    seen[resource.resourceIndex]=true;entireSelection_.push_back(resource);
+                    const bool extractable=resourceIsExtractable(resource);
+                    entireSelectionExtractable_|=extractable;
+                    if(!(bif?session().visibleBif:session().visibleLoose)[resource.resourceIndex])continue;
+                    filteredSelection_.push_back(resource);
+                    if(extractable) {++selectionExtractable_;selectionBytes_+=resourceSize(resource);}
+                }
             }
+            selectionItems_=selectedItems;selectionRevision_=treeRevision_;selectionSession_=activeSession_;
         }
-        return result;
+        return respectFilter?filteredSelection_:entireSelection_;
     }
 
     std::vector<neoshared::bif::ResourceSelection> allResourceSelections() const {
@@ -3037,9 +3098,7 @@ private:
             return;
         }
 
-        const std::size_t visibleCount =
-            static_cast<std::size_t>(std::count(session().visibleBif.begin(), session().visibleBif.end(), true)) +
-            static_cast<std::size_t>(std::count(session().visibleLoose.begin(), session().visibleLoose.end(), true));
+        const std::size_t visibleCount = session().visibleCount;
         const wxTreeItemId rootItem = session().treeRoot;
         const bool treeHasMatchingBranch = rootItem.IsOk() &&
             tree_->GetChildrenCount(rootItem, false) != 0u;
@@ -3064,14 +3123,10 @@ private:
         tree_->GetSelections(selectedItems);
         std::ostringstream text;
 
-        const auto writeSelectionSummary = [&](const std::vector<neoshared::bif::ResourceSelection>& selections) {
-            std::size_t extractable = 0u;
-            std::uint64_t bytes = 0u;
-            for (const auto& selection : selections) {
-                if (!resourceIsExtractable(selection)) continue;
-                ++extractable;
-                bytes += resourceSize(selection);
-            }
+        const auto writeSelectionSummary = [&]() {
+            const auto& selections=selectedResources();
+            const auto extractable=selectionExtractable_;
+            const auto bytes=selectionBytes_;
             const bool filteredScope = !filter_->GetValue().empty();
             text << (filteredScope ? "Resources in Search scope: " : "Resources: ")
                  << selections.size() << '\n'
@@ -3083,7 +3138,7 @@ private:
             text << "Selection\n"
                  << "=========\n\n"
                  << "Selected items: " << selectedItems.size() << '\n';
-            writeSelectionSummary(selectedResources());
+            writeSelectionSummary();
             text << "\nOverlapping branch selections are counted once.";
             details_->ChangeValue(wxui::toWx(text.str()));
             details_->SetInsertionPoint(0);
@@ -3091,17 +3146,10 @@ private:
         }
 
         if (data->kind == NodeKind::Root) {
-            std::uint64_t extractableBytes = 0u;
-            for (const auto& resource : session().archive.resources()) {
-                if (resource.extractable) extractableBytes += resource.size;
-            }
-            for (const auto& resource : session().looseArchives.resources()) {
-                if (resource.extractable) extractableBytes += resource.size;
-            }
+            const auto extractableBytes = session().extractableBytes;
             const std::size_t totalResources =
                 session().archive.resources().size() + session().looseArchives.resources().size();
-            const std::size_t totalExtractable = session().archive.extractableResourceCount() +
-                session().looseArchives.extractableResourceCount();
+            const auto totalExtractable = session().extractableCount;
             text << "Game Session\n"
                  << "============\n\n"
                  << "Game directory: "
@@ -3177,7 +3225,7 @@ private:
                  << "=============\n\n"
                  << "Root: " << neoshared::pathToUtf8(session().scanRoot) << '\n'
                  << "Archives: " << session().looseArchives.archives().size() << '\n';
-            writeSelectionSummary(selectedResources());
+            writeSelectionSummary();
             if (session().looseArchives.invalidArchiveCount() != 0u) {
                 text << "Invalid archives: " << session().looseArchives.invalidArchiveCount() << '\n';
             }
@@ -3206,7 +3254,7 @@ private:
                  << "==============\n\n"
                  << "Path: " << data->directoryPath << '\n'
                  << "Archives: " << archiveCount << '\n';
-            writeSelectionSummary(selectedResources());
+            writeSelectionSummary();
         } else if (data->kind == NodeKind::LooseArchive &&
                    data->ownerIndex < session().looseArchives.archives().size()) {
             const auto& looseArchive = session().looseArchives.archives()[data->ownerIndex];
@@ -3236,7 +3284,7 @@ private:
             text << "ITP category\n============\n\n"
                  << "Categories come from the installed ITP listings. Unlisted templates remain under Uncategorized.\n"
                  << "Each resource retains its original source.\n\n";
-            writeSelectionSummary(selectedResources());
+            writeSelectionSummary();
         } else if (data->kind == NodeKind::Type || data->kind == NodeKind::Page) {
             text << (data->kind == NodeKind::Page ? "Resource Page\n=============\n\n"
                                                   : "File Type\n=========\n\n")
@@ -3250,7 +3298,7 @@ private:
                      << neoshared::genericPathToUtf8(
                             session().looseArchives.archives()[data->ownerIndex].relativePath) << '\n';
             }
-            writeSelectionSummary(selectedResources());
+            writeSelectionSummary();
         } else if (data->kind == NodeKind::Resource) {
             text << "Resource\n"
                  << "========\n\n";
@@ -3322,27 +3370,15 @@ private:
         if(rebuilding_)return;
         const bool open = session().archive.isOpen();
         const bool complete = session().progress.empty() && session().error.empty();
-        const auto selections = open ? selectedResources()
-                                     : std::vector<neoshared::bif::ResourceSelection>{};
-        const auto entireSelections = open ? selectedResources(false)
-                                           : std::vector<neoshared::bif::ResourceSelection>{};
-        const std::size_t extractableSelectionCount = static_cast<std::size_t>(std::count_if(
-            selections.begin(), selections.end(),
-            [this](const neoshared::bif::ResourceSelection& selection) {
-                return resourceIsExtractable(selection);
-            }));
+        const auto& selections = selectedResources();
+        const auto& entireSelections = selectedResources(false);
+        const auto extractableSelectionCount = selectionExtractable_;
         const bool selectionExtractable = extractableSelectionCount != 0u;
-        const bool entireSelectionExtractable = std::any_of(
-            entireSelections.begin(), entireSelections.end(),
-            [this](const neoshared::bif::ResourceSelection& selection) {
-                return resourceIsExtractable(selection);
-            });
+        const bool entireSelectionExtractable = entireSelectionExtractable_;
         const bool filterActive = !filter_->GetValue().empty();
         const bool scopeNarrowed = filterActive &&
             selections.size() < entireSelections.size();
-        const bool anyExtractable = open &&
-            (session().archive.extractableResourceCount() != 0u ||
-             session().looseArchives.extractableResourceCount() != 0u);
+        const bool anyExtractable = open && session().extractableCount != 0;
         view_->Enable(!jobRunning_);
         if (openDirectoryButton_ != nullptr) openDirectoryButton_->Enable(!jobRunning_);
         if (openFilesButton_ != nullptr) openFilesButton_->Enable(!jobRunning_);
